@@ -51,6 +51,11 @@ SHOP = {
 	"tool:staff": ("Staff", 10000),
 	"tool:bow": ("Bow", 12500),
 	"tool:sword": ("Sword", 20000),
+	# Dances. The part after "emote:" names a file in the game's assets/emotes.
+	"emote:samba": ("Brazilian dance", 15000),
+	"emote:galing": ("Galing kong sumayaw", 15000),
+	"emote:gentleman": ("Gentleman", 15000),
+	"emote:chinese": ("Chinese dance", 15000),
 }
 
 # Everybody has these.
