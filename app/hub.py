@@ -18,6 +18,9 @@ log = logging.getLogger("farm")
 STATE_KEY = re.compile(r"door:\d{1,2}")   # the things in a world players can change
 VOICE_FRAME = 1200                        # bytes
 VOICE_PER_SECOND = 14000                  # bytes; the game sends about 8300
+FISH_KEY = re.compile(r"-?\d{1,3}_-?\d{1,3}_\d{1,2}|boot")
+FISH_PHASES = {"cast", "wait", "lure", "fight", "jump", "ground", "hold"}
+RESTOCK = 450                             # seconds until a caught fish is grown again
 
 
 class Seat:
@@ -31,6 +34,7 @@ class Seat:
 		self.number = number      # short id used on the wire
 		self.move: list | None = None
 		self.saved: list | None = None
+		self.fish: dict | None = None   # their line and hooked fish, as the game describes it
 		self._voice_left = float(VOICE_PER_SECOND)
 		self._voice_at = time.monotonic()
 
@@ -44,7 +48,7 @@ class Seat:
 		return True
 
 	def card(self) -> dict:
-		return {"n": self.number, "id": self.player, "name": self.name, "look": self.look, "m": self.move}
+		return {"n": self.number, "id": self.player, "name": self.name, "look": self.look, "m": self.move, "f": self.fish}
 
 
 class Room:
@@ -124,6 +128,60 @@ def _clean_move(m: object) -> list | None:
 	if not all(-2000 < v < 2000 for v in m[:7]) or not all(isinstance(v, str) and len(v) < 20 for v in m[7:]):
 		return None
 	return m
+
+
+def _clean_fish(v: object) -> dict | None:
+	"""{a: phase, t, h, e, o: places, f: fish key, s: species, g: grams, p: progress, x: not hungry}"""
+	if not isinstance(v, dict) or v.get("a") not in FISH_PHASES or len(json.dumps(v)) > 400:
+		return None
+	number = lambda n: isinstance(n, (int, float)) and -1e11 < n < 1e11
+	key = v.get("f", "")
+	if not isinstance(key, str) or (key and not FISH_KEY.fullmatch(key)):
+		return None
+	if not all(number(v.get(k, 0)) for k in ("t", "g", "p")):
+		return None
+	for k in ("h", "e", "o"):
+		if k in v and not (isinstance(v[k], list) and len(v[k]) == 3 and all(map(number, v[k]))):
+			return None
+	# each part of the catch comes with what is needed to draw it
+	needed = {"t", "h"} | ({"f", "s", "g"} if v["a"] not in ("cast", "wait") else set())
+	needed |= {"e", "p"} if v["a"] == "fight" else set()
+	needed |= {"e", "o"} if v["a"] == "jump" else set()
+	needed |= {"o"} if v["a"] == "ground" else set()
+	if not needed <= v.keys() or not isinstance(v.get("s", ""), str):
+		return None
+	return v
+
+
+async def _fish(room: Room, seat: Seat, message: dict) -> None:
+	value = message.get("v")
+	if value == {}:
+		had = seat.fish or {}
+		seat.fish = None
+		await tell(room, {"t": "fish", "n": seat.number, "v": {}}, but=seat.player)
+		kept = message.get("kept")
+		# only the fish that was actually on this player's line can be taken out of the water
+		if kept and kept == had.get("f") and FISH_KEY.fullmatch(kept):
+			now = time.time()
+			gone = {k: t for k, t in room.state.get("gone", {}).items() if now - t < RESTOCK}
+			gone[kept] = now
+			room.state["gone"] = gone
+			await tell(room, {"t": "gone", "f": kept, "at": now})
+			try:
+				await store.call("set_world_state", world=room.world["id"], change={"gone": gone})
+			except GameError:
+				pass  # logged; the fish stays away until the room empties
+		return
+	value = _clean_fish(value)
+	if value is None:
+		return
+	key = value.get("f", "")
+	# two anglers cannot have the same fish: the first one keeps it
+	if key and key != "boot" and any(s is not seat and s.fish and s.fish.get("f") == key for s in room.seats.values()):
+		await _send(seat, json.dumps({"t": "fish_taken", "f": key}))
+		return
+	seat.fish = value
+	await tell(room, {"t": "fish", "n": seat.number, "v": value}, but=seat.player)
 
 
 async def _save_place(room: Room, seat: Seat) -> None:
@@ -230,6 +288,8 @@ async def _hear(room: Room, seat: Seat, message: dict) -> None:
 		if move:
 			seat.move = move
 			await tell(room, {"t": "m", "n": seat.number, "m": move}, but=seat.player)
+	elif kind == "fish":
+		await _fish(room, seat, message)
 	elif kind == "state":
 		key, value = str(message.get("k")), message.get("v")
 		if STATE_KEY.fullmatch(key) and isinstance(value, bool):
