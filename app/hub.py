@@ -18,6 +18,7 @@ log = logging.getLogger("farm")
 STATE_KEY = re.compile(r"door:\d{1,2}")   # the things in a world players can change
 VOICE_FRAME = 1200                        # bytes
 VOICE_PER_SECOND = 14000                  # bytes; the game sends about 8300
+VOICE_REACH = 22.0                        # metres; the game fades voices out at 18
 FISH_KEY = re.compile(r"-?\d{1,3}_-?\d{1,3}_\d{1,2}|boot")
 FISH_PHASES = {"cast", "wait", "lure", "fight", "jump", "ground", "hold"}
 RESTOCK = 450                             # seconds until a caught fish is grown again
@@ -184,6 +185,17 @@ async def _fish(room: Room, seat: Seat, message: dict) -> None:
 	await tell(room, {"t": "fish", "n": seat.number, "v": value}, but=seat.player)
 
 
+def _near(a: Seat, b: Seat) -> bool:
+	if not a.move or not b.move:
+		return False
+	return sum((float(a.move[i]) - float(b.move[i])) ** 2 for i in range(3)) <= VOICE_REACH ** 2
+
+
+async def _voice(room: Room, seat: Seat, data: bytes) -> None:
+	"""A voice goes only to those standing near enough to hear it."""
+	await asyncio.gather(*[_send(s, data) for s in list(room.seats.values()) if s is not seat and _near(seat, s)])
+
+
 async def _save_place(room: Room, seat: Seat) -> None:
 	if seat.move is None or seat.saved == seat.move[:4]:
 		return
@@ -267,7 +279,7 @@ async def play(socket: WebSocket) -> None:
 				break
 			if got.get("bytes"):
 				if seat.may_talk(len(got["bytes"])):
-					await tell(room, bytes([seat.number]) + got["bytes"], but=seat.player)
+					await _voice(room, seat, bytes([seat.number]) + got["bytes"])
 				continue
 			try:
 				message = json.loads(got.get("text") or "")
