@@ -19,6 +19,8 @@ STATE_KEY = re.compile(r"door:\d{1,2}")   # the things in a world players can ch
 VOICE_FRAME = 1200                        # bytes
 VOICE_PER_SECOND = 14000                  # bytes; the game sends about 8300
 VOICE_REACH = 22.0                        # metres; the game fades voices out at 18
+CHAT_LENGTH = 120
+CHAT_BURST = 5                            # messages at once, then one every two seconds
 FISH_KEY = re.compile(r"-?\d{1,3}_-?\d{1,3}_\d{1,2}|boot")
 FISH_PHASES = {"cast", "wait", "lure", "fight", "jump", "ground", "hold"}
 RESTOCK = 450                             # seconds until a caught fish is grown again
@@ -36,6 +38,8 @@ class Seat:
 		self.move: list | None = None
 		self.saved: list | None = None
 		self.fish: dict | None = None   # their line and hooked fish, as the game describes it
+		self.chat_left = float(CHAT_BURST)
+		self.chat_at = time.monotonic()
 		self._voice_left = float(VOICE_PER_SECOND)
 		self._voice_at = time.monotonic()
 
@@ -196,6 +200,21 @@ async def _voice(room: Room, seat: Seat, data: bytes) -> None:
 	await asyncio.gather(*[_send(s, data) for s in list(room.seats.values()) if s is not seat and _near(seat, s)])
 
 
+async def _chat(room: Room, seat: Seat, message: dict) -> None:
+	"""A line of writing for everybody on the farm, the writer too. Nothing is kept."""
+	text = message.get("text")
+	if not isinstance(text, str):
+		return
+	text = " ".join("".join(c for c in text[:500] if c.isprintable() or c.isspace()).split())[:CHAT_LENGTH]
+	now = time.monotonic()
+	seat.chat_left = min(float(CHAT_BURST), seat.chat_left + (now - seat.chat_at) / 2.0)
+	seat.chat_at = now
+	if not text or seat.chat_left < 1.0:
+		return
+	seat.chat_left -= 1.0
+	await tell(room, {"t": "chat", "n": seat.number, "name": seat.name, "text": text})
+
+
 async def _save_place(room: Room, seat: Seat) -> None:
 	if seat.move is None or seat.saved == seat.move[:4]:
 		return
@@ -300,6 +319,8 @@ async def _hear(room: Room, seat: Seat, message: dict) -> None:
 		if move:
 			seat.move = move
 			await tell(room, {"t": "m", "n": seat.number, "m": move}, but=seat.player)
+	elif kind == "chat":
+		await _chat(room, seat, message)
 	elif kind == "fish":
 		await _fish(room, seat, message)
 	elif kind == "state":
